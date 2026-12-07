@@ -55,6 +55,40 @@ final class RemoteChangeTests: XCTestCase {
         XCTAssertEqual(Set(FolderSnapshot(folder: folder).entries.keys), ["a", "b"])
     }
 
+    func testSnapshotReportsDownloadWithUnchangedModificationDateAndSize() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("Download-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: folder) }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let placeholder = folder.appendingPathComponent(".page.txt.icloud")
+        try Data("Contents".utf8).write(to: placeholder)
+        let waiting = FolderSnapshot(folder: folder)
+
+        try fm.moveItem(at: placeholder, to: folder.appendingPathComponent("page.txt"))
+        let downloaded = FolderSnapshot(folder: folder)
+
+        XCTAssertEqual(downloaded.entries["page"]?.modified, waiting.entries["page"]?.modified)
+        XCTAssertEqual(downloaded.entries["page"]?.size, waiting.entries["page"]?.size)
+        XCTAssertEqual(downloaded.changes(since: waiting), [.modified(id: "page")])
+    }
+
+    func testPageBecomingUnavailableOnlyReloadsListWithDirtyEditor() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("Evicted-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: folder) }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("page.txt")
+        try Data("Contents".utf8).write(to: file)
+        let downloaded = FolderSnapshot(folder: folder)
+
+        try fm.moveItem(at: file, to: folder.appendingPathComponent(".page.txt.icloud"))
+        let waiting = FolderSnapshot(folder: folder)
+        let actions = waiting.changes(since: downloaded).flatMap {
+            decide($0, openPageID: "page", editorDirty: true)
+        }
+        XCTAssertEqual(actions, [.reloadList])
+    }
+
     func testPlaceholderListedAsDownloading() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Placeholder-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

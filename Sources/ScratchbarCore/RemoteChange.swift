@@ -3,12 +3,13 @@ import Foundation
 /// Something that happened to a page file outside this app's editor.
 public enum RemoteEvent: Equatable, Hashable, Sendable {
     case modified(id: String)
+    case downloading(id: String)
     case deleted(id: String)
     case conflict(id: String)
 
     public var id: String {
         switch self {
-        case .modified(let id), .deleted(let id), .conflict(let id): return id
+        case .modified(let id), .downloading(let id), .deleted(let id), .conflict(let id): return id
         }
     }
 }
@@ -23,6 +24,7 @@ public func decide(_ event: RemoteEvent, openPageID: String?, editorDirty: Bool)
     guard event.id == openPageID else { return [.reloadList] }
     switch event {
     case .modified: return [.reloadList, editorDirty ? .showEditedBanner : .reloadOpenPage]
+    case .downloading: return [.reloadList]
     case .deleted: return [.reloadList, .showDeletedBanner]
     case .conflict: return [.reloadList, .showEditedBanner]
     }
@@ -47,15 +49,17 @@ func placeholderID(fileName name: String) -> String? {
     return String(name.dropFirst().dropLast(suffix.count))
 }
 
-/// Modification dates and sizes of the pages in a folder, compared over time
-/// to spot changes made by iCloud, Finder or another editor.
+/// File metadata and download status, compared over time to spot changes made
+/// by iCloud, Finder or another editor.
 public struct FolderSnapshot: Equatable, Sendable {
     public struct Entry: Equatable, Sendable {
         public let modified: Date
         public let size: Int
-        public init(modified: Date, size: Int) {
+        public let isDownloading: Bool
+        public init(modified: Date, size: Int, isDownloading: Bool = false) {
             self.modified = modified
             self.size = size
+            self.isDownloading = isDownloading
         }
     }
 
@@ -73,24 +77,30 @@ public struct FolderSnapshot: Equatable, Sendable {
         for url in urls {
             let name = url.lastPathComponent
             let id: String
+            let isDownloading: Bool
             if let placeholder = placeholderID(fileName: name) {
                 id = placeholder
+                isDownloading = true
             } else if !name.hasPrefix("."), url.pathExtension == PageKind.text.rawValue {
                 id = url.deletingPathExtension().lastPathComponent
+                isDownloading = !PageStore.isDownloaded(url)
             } else {
                 continue
             }
+            // Prefer downloaded files when iCloud briefly lists both forms.
+            if isDownloading && entries[id]?.isDownloading == false { continue }
             let values = try? url.resourceValues(forKeys: Set(keys))
-            entries[id] = Entry(modified: values?.contentModificationDate ?? .distantPast, size: values?.fileSize ?? 0)
+            entries[id] = Entry(modified: values?.contentModificationDate ?? .distantPast,
+                                size: values?.fileSize ?? 0, isDownloading: isDownloading)
         }
         self.entries = entries
     }
 
-    /// Pages added or changed (`.modified`) and removed (`.deleted`) since `old`.
+    /// Changes since `old`, including pages that still need to download.
     public func changes(since old: FolderSnapshot) -> [RemoteEvent] {
         var events: [RemoteEvent] = []
         for (id, entry) in entries where old.entries[id] != entry {
-            events.append(.modified(id: id))
+            events.append(entry.isDownloading ? .downloading(id: id) : .modified(id: id))
         }
         for id in old.entries.keys where entries[id] == nil {
             events.append(.deleted(id: id))

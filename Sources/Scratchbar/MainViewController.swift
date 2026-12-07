@@ -32,6 +32,8 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
     private(set) var pages: [Page] = []
     private(set) var currentID: String?
     private var countWork: DispatchWorkItem?
+    private var downloadTimer: Timer?
+    private var downloadingPageID: String?
 
     /// Hooks provided by the app.
     var isPinned: () -> Bool = { false }
@@ -65,6 +67,8 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    deinit { downloadTimer?.invalidate() }
 
     // MARK: - View
 
@@ -324,7 +328,27 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
         }
         pages = loaded
         if searchIDs != nil { updateSearch() }
-        showList(selectedID: currentID)
+        if let id = downloadingPageID, id == currentID,
+           loaded.contains(where: { $0.id == id && !$0.isDownloading }) {
+            load(id: id)
+        } else {
+            watchDownloads()
+            showList(selectedID: currentID)
+        }
+    }
+
+    /// iCloud can finish a download without raising a directory event.
+    private func watchDownloads() {
+        let selectedIsDownloading = downloadingPageID.map { scheduler.knownOnDisk.contains($0) } ?? false
+        let listHasDownloads = pages.contains { $0.isDownloading && scheduler.knownOnDisk.contains($0.id) }
+        if !selectedIsDownloading && !listHasDownloads {
+            downloadTimer?.invalidate()
+            downloadTimer = nil
+        } else if downloadTimer == nil {
+            downloadTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.reloadList()
+            }
+        }
     }
 
     /// Called whenever the window is about to show.
@@ -362,13 +386,17 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
     private func load(id: String) {
         clearBanner()
         currentID = id
+        let wasDownloading = downloadingPageID == id
+        downloadingPageID = nil
         UserDefaults.standard.set(id, forKey: DefaultsKey.lastPageID)
         // Decide from the read itself, not from the cached list of pages on disk.
         do {
             let text = try store.read(id)
             scheduler.knownOnDisk.insert(id)
             showPageText(text)
-        } catch PageStoreError.notDownloaded {
+        } catch where (error as? PageStoreError) == .notDownloaded
+            || (wasDownloading && scheduler.knownOnDisk.contains(id) && Self.isMissingFile(error)) {
+            downloadingPageID = id
             editorHoldsPageText = false
             setEditorText("Downloading from iCloud…", editable: false)
         } catch where Self.isMissingFile(error) && !scheduler.knownOnDisk.contains(id) {
@@ -379,11 +407,13 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
             editorHoldsPageText = false
             setEditorText("Couldn't open this page:\n\(error.localizedDescription)", editable: false)
         }
+        watchDownloads()
         refreshHighlights(scrollToFirst: true)
         showList(selectedID: id)
     }
 
     private func showPageText(_ text: String) {
+        downloadingPageID = nil
         lastSavedText = text
         editorHoldsPageText = true
         setEditorText(text, editable: true)
@@ -475,7 +505,9 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
         scheduler.flush()
         currentID = nil
         pages = []
+        downloadingPageID = nil
         scheduler.knownOnDisk = []
+        watchDownloads()
         if view.window?.isVisible == true {
             prepareForShow(newPage: false)
         }
@@ -521,8 +553,11 @@ final class MainViewController: NSViewController, NSTextViewDelegate, NSSearchFi
         for event in events {
             if event.id == currentID, case .modified = event {
                 // Our own saves show up here too: ignore anything we already have.
-                let disk = (try? store.read(event.id)) ?? ""
-                if disk == textView.string || disk == lastSavedText { continue }
+                guard let disk = try? store.read(event.id) else {
+                    actions.append(.reloadList)
+                    continue
+                }
+                if editorHoldsPageText && (disk == textView.string || disk == lastSavedText) { continue }
                 otherText = disk
             }
             if case .conflict(let id) = event, id == currentID { otherText = conflictTexts[id] }
